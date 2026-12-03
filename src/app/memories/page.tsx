@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Memory } from "@/lib/sample-data";
+import { uploadMemoryFile } from "@/lib/upload-client";
 
 const SAMPLE_TAGS = ["All", "Favorites", "Adventures", "Quiet Moments", "Inside Jokes", "Milestones"];
 
@@ -216,56 +217,26 @@ function MemoriesContent() {
     });
   };
 
-  // Convert File to Base64 / Data URL for persistent in-memory and client display
-  const fileToDataUrl = (file: File): Promise<string> => {
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        resolve(reader.result as string);
-      };
-      reader.readAsDataURL(file);
-    });
-  };
-
-  // Submit queued files to API & local state
+  // Submit queued files through authenticated presigned upload pipeline
   const handleUploadSubmit = async () => {
     if (queuedFiles.length === 0) return;
 
     try {
       setIsUploading(true);
-      const itemsToUpload: Partial<Memory>[] = [];
+      const uploadedCount = queuedFiles.length;
 
       for (const qf of queuedFiles) {
-        let imageUrl = qf.previewUrl;
-        // Convert to data URL so it can be saved persistently
-        if (qf.mediaType === "image") {
-          imageUrl = await fileToDataUrl(qf.file);
-        } else {
-          imageUrl = "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=1200&q=80";
-        }
-
         const titleFromName = qf.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
-
-        itemsToUpload.push({
+        await uploadMemoryFile({
+          file: qf.file,
           title: titleFromName,
           caption: uploadStory || `Imported from ${qf.folderPath || "device"}`,
-          story: uploadStory || `Saved to House of Memories.`,
-          imageUrl,
+          story: uploadStory || "Saved to House of Memories.",
           mediaType: qf.mediaType,
           tag: uploadTag,
           location: qf.folderPath ? `Folder: ${qf.folderPath.split("/")[0]}` : "Our Sanctuary",
-          author: "Alex",
         });
       }
-
-      const res = await fetch("/api/memories", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items: itemsToUpload }),
-      });
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Upload failed");
 
       // Clean up preview object URLs
       queuedFiles.forEach((f) => {
@@ -275,7 +246,7 @@ function MemoriesContent() {
       setQueuedFiles([]);
       setUploadStory("");
       setShowUploadModal(false);
-      setUploadSuccessMessage(`Successfully uploaded ${itemsToUpload.length} moments! ✨`);
+      setUploadSuccessMessage(`Successfully uploaded ${uploadedCount} moments! ✨`);
       setTimeout(() => setUploadSuccessMessage(null), 4000);
 
       // Refresh gallery with new memories

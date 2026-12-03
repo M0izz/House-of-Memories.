@@ -45,11 +45,15 @@ export async function updateSession(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
-  const isAuthPage = request.nextUrl.pathname.startsWith("/auth");
+  const pathname = request.nextUrl.pathname;
+  const isAuthPage = pathname.startsWith("/auth");
+  const isStaticFile = /\.(?:svg|png|jpg|jpeg|gif|webp|ico|css|js|map|woff2?|txt|xml|json)$/i.test(
+    pathname
+  );
   const isPublicAsset =
-    request.nextUrl.pathname.startsWith("/_next") ||
-    request.nextUrl.pathname.startsWith("/api") ||
-    request.nextUrl.pathname.includes(".");
+    pathname.startsWith("/_next") ||
+    pathname.startsWith("/api") ||
+    isStaticFile;
 
   if (!user && !isAuthPage && !isPublicAsset) {
     const url = request.nextUrl.clone();

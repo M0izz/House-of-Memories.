@@ -1,31 +1,63 @@
 "use client";
 
 import { useState } from "react";
-import { Heart, Sparkles, Lock, Mail, ArrowRight } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Heart, Lock, Mail, ArrowRight } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
 
 export default function LoginPage() {
+  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [isError, setIsError] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsLoading(true);
     setMessage(null);
+    setIsError(false);
 
-    // Placeholder until Supabase credentials are configured in .env.local
-    setTimeout(() => {
+    try {
+      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+      const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+      if (
+        !supabaseUrl ||
+        !supabaseKey ||
+        supabaseUrl.includes("placeholder") ||
+        supabaseKey.includes("placeholder")
+      ) {
+        setMessage("Supabase is not configured in .env.local. Running in local development mode.");
+        return;
+      }
+
+      const supabase = createClient();
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+
+      if (error) {
+        setIsError(true);
+        setMessage(error.message || "Invalid email or password.");
+        return;
+      }
+
+      router.push("/");
+      router.refresh();
+    } catch {
+      setIsError(true);
+      setMessage("Unable to sign in right now. Please try again.");
+    } finally {
       setIsLoading(false);
-      setMessage("Please connect your Supabase project in .env.local to authenticate.");
-    }, 600);
+    }
   };
 
   return (
     <div className="min-h-[85vh] flex flex-col items-center justify-center px-4">
-      {/* Container Card */}
       <div className="w-full max-w-md bg-white rounded-3xl p-8 sm:p-10 border border-plum/10 shadow-float relative overflow-hidden">
-        {/* Subtle decorative glow */}
         <div className="absolute -top-12 -right-12 w-32 h-32 rounded-full bg-blush/60 blur-2xl pointer-events-none" />
         <div className="absolute -bottom-12 -left-12 w-32 h-32 rounded-full bg-butter/60 blur-2xl pointer-events-none" />
 
@@ -42,7 +74,6 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* Login Form */}
         <form onSubmit={handleLogin} className="space-y-4 relative">
           <div>
             <label className="block text-xs font-semibold text-plum/70 mb-1.5 uppercase tracking-wider">
@@ -79,7 +110,13 @@ export default function LoginPage() {
           </div>
 
           {message && (
-            <div className="p-3 rounded-xl bg-butter/60 border border-butter-dark text-plum text-xs text-center font-medium">
+            <div
+              className={`p-3 rounded-xl border text-xs text-center font-medium ${
+                isError
+                  ? "bg-rose-50 border-rose-200 text-rose-800"
+                  : "bg-butter/60 border-butter-dark text-plum"
+              }`}
+            >
               {message}
             </div>
           )}

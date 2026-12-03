@@ -80,13 +80,20 @@ export function verifyBackupIntegrity(backupFilePath) {
 export async function restoreDatabase(options = {}) {
   const {
     backupPath = getLatestBackup(options.backupDir || BACKUP_DIR),
-    passphrase = process.env.HOM_BACKUP_ENCRYPTION_KEY || "house-of-memories-secure-dr-key-2027",
+    passphrase = process.env.HOM_BACKUP_ENCRYPTION_KEY,
     verifyOnly = false,
     confirmProductionOverwrite = false,
     targetSupabaseUrl = null,
     targetServiceKey = null,
     customStore = null, // Mock DB for isolated test environments
   } = options;
+
+  if (!passphrase || passphrase.length < 12) {
+    throw new Error(
+      "SECURITY ERROR: Missing backup decryption key. " +
+      "Set HOM_BACKUP_ENCRYPTION_KEY or provide the backup passphrase."
+    );
+  }
 
   console.log("============================================================");
   console.log("📥 House of Memories — Database Restore & Decryption");

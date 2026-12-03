@@ -1,14 +1,11 @@
 import { NextResponse } from "next/server";
-import { getAuthContext } from "@/lib/repositories/memory-repository";
-import { getAuthorizedDownloadUrl } from "@/lib/storage/r2";
+import { getAuthorizedDownloadUrl, assertStoragePathOwnership } from "@/lib/storage/r2";
+import { requireAuthSpace, safeErrorResponse } from "@/lib/api-security";
 
 export async function GET(request: Request) {
   try {
-    const auth = await getAuthContext();
-
-    if (!auth.isAuthenticated) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
     const { searchParams } = new URL(request.url);
     const storagePath = searchParams.get("storagePath");
@@ -20,28 +17,18 @@ export async function GET(request: Request) {
       );
     }
 
-    // Verify cross-space boundary:
-    // If path starts with spaces/<spaceId>/..., check that user belongs to this space!
-    if (auth.spaceId && storagePath.startsWith("spaces/")) {
-      const pathSpaceId = storagePath.split("/")[1];
-      if (pathSpaceId && pathSpaceId !== auth.spaceId) {
-        return NextResponse.json(
-          { error: "Access denied to cross-space media asset." },
-          { status: 403 }
-        );
-      }
-    }
+    const sanitizedPath = assertStoragePathOwnership(
+      storagePath,
+      authCheck.auth.spaceId
+    );
 
-    const downloadUrl = await getAuthorizedDownloadUrl(storagePath);
+    const downloadUrl = await getAuthorizedDownloadUrl(sanitizedPath);
 
     return NextResponse.json({
       success: true,
       downloadUrl,
     });
-  } catch (error: any) {
-    return NextResponse.json(
-      { error: error?.message || "Failed to generate download URL" },
-      { status: 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to generate download URL");
   }
 }

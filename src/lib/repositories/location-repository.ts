@@ -126,6 +126,18 @@ async function getSupabaseServerClient(): Promise<any> {
   return createClient();
 }
 
+function escapeIlike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function isUndefinedFunctionError(err: any): boolean {
+  if (!err) return false;
+  return (
+    err.code === "42883" ||
+    Boolean(err.message?.includes("function") && err.message?.includes("does not exist"))
+  );
+}
+
 // ----------------------------------------------------------------------------
 // Public Hardened Repository Methods
 // ----------------------------------------------------------------------------
@@ -185,8 +197,8 @@ export async function fetchLocations(options?: {
       .eq("space_id", auth.spaceId)
       .order("created_at", { ascending: false });
 
-    if (options?.search) {
-      query = query.ilike("name", `%${options.search}%`);
+    if (options?.search?.trim()) {
+      query = query.ilike("name", `%${escapeIlike(options.search.trim())}%`);
     }
 
     const { data, error } = await query;
@@ -390,6 +402,7 @@ export async function createLocationRecord(input: {
     );
   }
 
+  const uniqueMemoryIds = input.memoryIds ? Array.from(new Set(input.memoryIds)) : undefined;
   const auth = await getAuthContext();
 
   if (!auth.isDemoMode) {
@@ -416,7 +429,7 @@ export async function createLocationRecord(input: {
           p_region: input.region?.trim() || null,
           p_country: input.country?.trim() || null,
           p_description: input.description?.trim() || null,
-          p_memory_ids: input.memoryIds || null,
+          p_memory_ids: uniqueMemoryIds || null,
         }
       );
 
@@ -442,23 +455,23 @@ export async function createLocationRecord(input: {
         };
       }
 
-      if (rpcError && !rpcError.message?.includes("function create_location_atomic") && !rpcError.message?.includes("does not exist")) {
+      if (rpcError && !isUndefinedFunctionError(rpcError)) {
         // Real validation or integrity error from the database trigger/function: throw immediately
         throw new Error(rpcError.message);
       }
     } catch (rpcErr: any) {
-      if (rpcErr.message && !rpcErr.message.includes("does not exist")) {
+      if (!isUndefinedFunctionError(rpcErr)) {
         throw rpcErr;
       }
     }
 
     // Atomic application-level fallback for environments without RPC migration applied
     // 1. Verify that all requested memories exist and belong to auth.spaceId
-    if (input.memoryIds && input.memoryIds.length > 0) {
+    if (uniqueMemoryIds && uniqueMemoryIds.length > 0) {
       const { data: validMemories, error: memError } = await supabase
         .from("memories")
         .select("id")
-        .in("id", input.memoryIds)
+        .in("id", uniqueMemoryIds)
         .eq("space_id", auth.spaceId)
         .is("deleted_at", null);
 
@@ -466,7 +479,7 @@ export async function createLocationRecord(input: {
         throw new Error(`Failed to validate memory links: ${memError.message}`);
       }
 
-      if ((validMemories || []).length !== input.memoryIds.length) {
+      if ((validMemories || []).length !== uniqueMemoryIds.length) {
         throw new Error("Atomic rollback: One or more requested memories do not exist or belong to a different memory space.");
       }
     }
@@ -494,8 +507,8 @@ export async function createLocationRecord(input: {
     }
 
     // 3. Insert memory links
-    if (input.memoryIds && input.memoryIds.length > 0) {
-      const linkPayloads = input.memoryIds.map((memId) => ({
+    if (uniqueMemoryIds && uniqueMemoryIds.length > 0) {
+      const linkPayloads = uniqueMemoryIds.map((memId) => ({
         location_id: newLoc.id,
         memory_id: memId,
       }));
@@ -527,8 +540,8 @@ export async function createLocationRecord(input: {
   const validMemoryIds = new Set(allMemories.map((m) => m.id));
 
   // Atomic link validation: every memory must exist
-  if (input.memoryIds && input.memoryIds.length > 0) {
-    for (const memId of input.memoryIds) {
+  if (uniqueMemoryIds && uniqueMemoryIds.length > 0) {
+    for (const memId of uniqueMemoryIds) {
       if (!validMemoryIds.has(memId)) {
         throw new Error(`Atomic rollback: Memory ID ${memId} not found in current memory space.`);
       }
@@ -553,13 +566,13 @@ export async function createLocationRecord(input: {
     createdBy: auth.userId || "local-dev-user",
     createdAt: now,
     updatedAt: now,
-    memoryCount: input.memoryIds?.length || 0,
+    memoryCount: uniqueMemoryIds?.length || 0,
   };
 
   store.locations.unshift(newRecord);
 
-  if (input.memoryIds && input.memoryIds.length > 0) {
-    for (const memId of input.memoryIds) {
+  if (uniqueMemoryIds && uniqueMemoryIds.length > 0) {
+    for (const memId of uniqueMemoryIds) {
       store.links.push({
         id: `link-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         locationId: newId,
@@ -597,6 +610,8 @@ export async function updateLocationRecord(
     }
   }
 
+  const uniqueMemoryIds =
+    input.memoryIds !== undefined ? Array.from(new Set(input.memoryIds)) : undefined;
   const auth = await getAuthContext();
 
   if (!auth.isDemoMode) {
@@ -632,8 +647,8 @@ export async function updateLocationRecord(
           p_region: input.region !== undefined ? input.region : null,
           p_country: input.country !== undefined ? input.country : null,
           p_description: input.description !== undefined ? input.description : null,
-          p_memory_ids: input.memoryIds || null,
-          p_sync_memories: input.memoryIds !== undefined,
+          p_memory_ids: uniqueMemoryIds || null,
+          p_sync_memories: uniqueMemoryIds !== undefined,
         }
       );
 
@@ -659,25 +674,25 @@ export async function updateLocationRecord(
         };
       }
 
-      if (rpcError && !rpcError.message?.includes("does not exist")) {
+      if (rpcError && !isUndefinedFunctionError(rpcError)) {
         throw new Error(rpcError.message);
       }
     } catch (rpcErr: any) {
-      if (rpcErr.message && !rpcErr.message.includes("does not exist")) {
+      if (!isUndefinedFunctionError(rpcErr)) {
         throw rpcErr;
       }
     }
 
     // Fallback atomic updates
-    if (input.memoryIds !== undefined && input.memoryIds.length > 0) {
+    if (uniqueMemoryIds !== undefined && uniqueMemoryIds.length > 0) {
       const { data: validMemories, error: memError } = await supabase
         .from("memories")
         .select("id")
-        .in("id", input.memoryIds)
+        .in("id", uniqueMemoryIds)
         .eq("space_id", auth.spaceId)
         .is("deleted_at", null);
 
-      if (memError || (validMemories || []).length !== input.memoryIds.length) {
+      if (memError || (validMemories || []).length !== uniqueMemoryIds.length) {
         throw new Error("Atomic rollback: One or more requested memories do not belong to your memory space.");
       }
     }
@@ -702,10 +717,10 @@ export async function updateLocationRecord(
 
     if (updateError) throw updateError;
 
-    if (input.memoryIds !== undefined) {
+    if (uniqueMemoryIds !== undefined) {
       await supabase.from("memory_location_links").delete().eq("location_id", id);
-      if (input.memoryIds.length > 0) {
-        const links = input.memoryIds.map((mId) => ({
+      if (uniqueMemoryIds.length > 0) {
+        const links = uniqueMemoryIds.map((mId) => ({
           location_id: id,
           memory_id: mId,
         }));
@@ -720,13 +735,16 @@ export async function updateLocationRecord(
 
   // Local Dev Storage
   const store = loadLocalStore();
-  const idx = store.locations.findIndex((l) => l.id === id);
+  const currentSpaceId = auth.spaceId || "space-hom-main";
+  const idx = store.locations.findIndex(
+    (l) => l.id === id && (!l.spaceId || l.spaceId === currentSpaceId)
+  );
   if (idx === -1) throw new Error("Location not found.");
 
-  if (input.memoryIds !== undefined && input.memoryIds.length > 0) {
+  if (uniqueMemoryIds !== undefined && uniqueMemoryIds.length > 0) {
     const allMemories = listAllMemories();
     const validMemoryIds = new Set(allMemories.map((m) => m.id));
-    for (const memId of input.memoryIds) {
+    for (const memId of uniqueMemoryIds) {
       if (!validMemoryIds.has(memId)) {
         throw new Error(`Atomic rollback: Memory ${memId} not found.`);
       }
@@ -749,10 +767,10 @@ export async function updateLocationRecord(
 
   store.locations[idx] = updated;
 
-  if (input.memoryIds !== undefined) {
+  if (uniqueMemoryIds !== undefined) {
     store.links = store.links.filter((l) => l.locationId !== id);
     const now = new Date().toISOString();
-    for (const memId of input.memoryIds) {
+    for (const memId of uniqueMemoryIds) {
       store.links.push({
         id: `link-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         locationId: id,
@@ -808,7 +826,10 @@ export async function deleteLocationRecord(id: string): Promise<{
 
   // Local Dev Storage
   const store = loadLocalStore();
-  const locIndex = store.locations.findIndex((l) => l.id === id);
+  const currentSpaceId = auth.spaceId || "space-hom-main";
+  const locIndex = store.locations.findIndex(
+    (l) => l.id === id && (!l.spaceId || l.spaceId === currentSpaceId)
+  );
   if (locIndex === -1) {
     throw new Error("Location not found.");
   }

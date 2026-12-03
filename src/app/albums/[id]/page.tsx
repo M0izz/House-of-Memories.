@@ -28,6 +28,7 @@ import {
 import { cn, formatDate, formatRelativeTime } from "@/lib/utils";
 import { AlbumRecord } from "@/lib/albums-store";
 import { Memory } from "@/lib/sample-data";
+import { uploadMemoryFile } from "@/lib/upload-client";
 
 export default function AlbumDetailPage({
   params,
@@ -193,64 +194,29 @@ export default function AlbumDetailPage({
     });
   };
 
-  const fileToDataUrl = (file: File): Promise<string> => {
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        resolve(reader.result as string);
-      };
-      reader.readAsDataURL(file);
-    });
-  };
-
   const handleUploadDirectToAlbum = async () => {
     if (queuedFiles.length === 0) return;
 
     try {
       setIsUploading(true);
-      const itemsToUpload: Partial<Memory>[] = [];
 
       for (const qf of queuedFiles) {
-        let imageUrl = qf.previewUrl;
-        if (qf.mediaType === "image") {
-          imageUrl = await fileToDataUrl(qf.file);
-        } else {
-          imageUrl = "https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=1200&q=80";
-        }
-
         const titleFromName = qf.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
-
-        itemsToUpload.push({
+        await uploadMemoryFile({
+          file: qf.file,
           title: titleFromName,
           caption: qf.folderPath ? `From folder: ${qf.folderPath}` : `Uploaded directly to ${album?.title || "Album"}`,
           story: qf.folderPath ? `Organized from directory: ${qf.folderPath}` : "Cherished moment captured together.",
           location: "Shared Memories",
-          imageUrl,
           tag: "Album Upload",
           mediaType: qf.mediaType,
-          isFavorite: false,
-          author: "Both of Us",
+          albumId: id,
         });
       }
 
-      const res = await fetch("/api/memories", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items: itemsToUpload }),
+      queuedFiles.forEach((f) => {
+        if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
       });
-
-      if (!res.ok) throw new Error("Failed to upload files");
-      const data = await res.json();
-      const createdIds = data.memories ? data.memories.map((m: any) => m.id) : [];
-
-      if (createdIds.length > 0) {
-        await fetch(`/api/albums/${id}/memories`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ memoryIds: createdIds }),
-        });
-      }
-
       setQueuedFiles([]);
       setShowAddModal(false);
       fetchAlbum();

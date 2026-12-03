@@ -5,9 +5,12 @@ import {
   updateLocationRecord,
   deleteLocationRecord,
 } from "@/lib/repositories/location-repository";
-import { getAuthContext } from "@/lib/repositories/memory-repository";
-
-const MAX_BODY_BYTES = 100 * 1024; // 100 KB
+import {
+  requireAuthSpace,
+  readJsonBodyWithLimit,
+  isValidRecordId,
+  safeErrorResponse,
+} from "@/lib/api-security";
 
 const UpdateLocationSchema = z.object({
   name: z.string().trim().min(1, "Location name cannot be empty").max(120).optional(),
@@ -26,16 +29,11 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const auth = await getAuthContext();
-    if (!auth.isAuthenticated) {
-      return NextResponse.json(
-        { error: "Authentication required." },
-        { status: 401 }
-      );
-    }
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
     const { id } = await params;
-    if (!id || id.length > 100) {
+    if (!isValidRecordId(id, authCheck.auth.isDemoMode)) {
       return NextResponse.json(
         { error: "Invalid location identifier." },
         { status: 400 }
@@ -55,11 +53,8 @@ export async function GET(
       success: true,
       location,
     });
-  } catch (error: any) {
-    return NextResponse.json(
-      { error: error?.message || "Failed to fetch location." },
-      { status: 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to fetch location.");
   }
 }
 
@@ -68,31 +63,18 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const contentLength = request.headers.get("content-length");
-    if (contentLength && parseInt(contentLength, 10) > MAX_BODY_BYTES) {
-      return NextResponse.json(
-        { error: "Payload too large. Maximum size is 100 KB." },
-        { status: 413 }
-      );
-    }
-
-    const auth = await getAuthContext();
-    if (!auth.isAuthenticated) {
-      return NextResponse.json(
-        { error: "Authentication required." },
-        { status: 401 }
-      );
-    }
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
     const { id } = await params;
-    if (!id || id.length > 100) {
+    if (!isValidRecordId(id, authCheck.auth.isDemoMode)) {
       return NextResponse.json(
         { error: "Invalid location identifier." },
         { status: 400 }
       );
     }
 
-    const body = await request.json();
+    const body = await readJsonBodyWithLimit(request);
     const validated = UpdateLocationSchema.safeParse(body);
 
     if (!validated.success) {
@@ -105,6 +87,17 @@ export async function PATCH(
       );
     }
 
+    if (validated.data.memoryIds) {
+      for (const memId of validated.data.memoryIds) {
+        if (!isValidRecordId(memId, authCheck.auth.isDemoMode)) {
+          return NextResponse.json(
+            { error: "Invalid memory identifier in linked memories." },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
     const { location, isDemoMode } = await updateLocationRecord(id, validated.data);
 
     return NextResponse.json({
@@ -112,15 +105,8 @@ export async function PATCH(
       location,
       isDemoMode,
     });
-  } catch (error: any) {
-    const isNotFound = error.message?.includes("not found");
-    const isAtomicRollback = error.message?.includes("Atomic rollback");
-    const isUnauthorized = error.message?.includes("Unauthorized") || error.message?.includes("Access denied");
-
-    return NextResponse.json(
-      { error: error?.message || "Failed to update location." },
-      { status: isNotFound ? 404 : isAtomicRollback ? 400 : isUnauthorized ? 403 : 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to update location.");
   }
 }
 
@@ -129,23 +115,17 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const auth = await getAuthContext();
-    if (!auth.isAuthenticated) {
-      return NextResponse.json(
-        { error: "Authentication required." },
-        { status: 401 }
-      );
-    }
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
     const { id } = await params;
-    if (!id || id.length > 100) {
+    if (!isValidRecordId(id, authCheck.auth.isDemoMode)) {
       return NextResponse.json(
         { error: "Invalid location identifier." },
         { status: 400 }
       );
     }
 
-    // Verify existence in space before deleting
     const existing = await fetchLocationById(id);
     if (!existing) {
       return NextResponse.json(
@@ -161,13 +141,7 @@ export async function DELETE(
       message: "Location pin removed successfully. Associated memories remain safely preserved.",
       isDemoMode: result.isDemoMode,
     });
-  } catch (error: any) {
-    const isNotFound = error.message?.includes("not found");
-    const isForbidden = error.message?.includes("Unauthorized") || error.message?.includes("denied");
-
-    return NextResponse.json(
-      { error: error?.message || "Failed to delete location pin." },
-      { status: isNotFound ? 404 : isForbidden ? 403 : 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to delete location pin.");
   }
 }

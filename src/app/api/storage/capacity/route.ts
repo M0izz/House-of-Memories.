@@ -1,36 +1,32 @@
 // ============================================================================
-// House of Memories — Storage Capacity Monitor & Health API Route
-// Authenticated, Supabase Metadata Authority, Real Measured Metrics
+// House of Memories — Storage Capacity Monitor & Health API Route (Hardened)
+// Authenticated, Space-Scoped, Supabase Metadata Authority
 // ============================================================================
 
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import {
   getPrimaryStorageProvider,
-  getSecondaryStorageProviders,
   MinIOStorageProvider,
   R2StorageProvider,
   OCIObjectStorageProvider,
 } from "@/lib/storage";
+import { requireAuthSpace, safeErrorResponse } from "@/lib/api-security";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const supabase = await createClient();
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
-    // 1. Authenticate Member
-    const {
-      data: { user },
-      error: authError,
-    } = await supabase.auth.getUser();
+    const { auth } = authCheck;
+    const isDevLocalAllowed =
+      process.env.NODE_ENV !== "production" &&
+      (process.env.NODE_ENV === "development" ||
+        process.env.ALLOW_LOCAL_STORAGE === "true");
 
-    const isDev = process.env.NODE_ENV === "development" || process.env.ALLOW_LOCAL_STORAGE === "true";
-    if (!user && !isDev) {
-      return NextResponse.json({ error: "Unauthorized access to storage metrics." }, { status: 401 });
-    }
-
-    // 2. Query Primary Storage Provider
+    // 1. Query Primary Storage Provider
     const minio = new MinIOStorageProvider();
     const isPrimaryConfigured = minio.isConfigured();
 
@@ -71,8 +67,7 @@ export async function GET() {
         alertLevel,
         alertMessage,
       };
-    } else if (isDev) {
-      // Offline local provider status (explicitly labeled as development only)
+    } else if (isDevLocalAllowed) {
       try {
         const localProvider = getPrimaryStorageProvider();
         const localCapacity = await localProvider.getCapacity();
@@ -93,7 +88,7 @@ export async function GET() {
       }
     }
 
-    // 3. Query Secondary Storage Providers
+    // 2. Query Secondary Storage Providers
     const r2 = new R2StorageProvider();
     const ociObj = new OCIObjectStorageProvider();
 
@@ -102,19 +97,23 @@ export async function GET() {
         provider: r2.name,
         type: r2.type,
         configured: r2.isConfigured(),
-        health: r2.isConfigured() ? await r2.healthCheck() : { healthy: false, latencyMs: 0, message: "R2 unconfigured." },
+        health: r2.isConfigured()
+          ? await r2.healthCheck()
+          : { healthy: false, latencyMs: 0, message: "R2 unconfigured." },
         capacity: r2.isConfigured() ? await r2.getCapacity() : null,
       },
       {
         provider: ociObj.name,
         type: ociObj.type,
         configured: ociObj.isConfigured(),
-        health: ociObj.isConfigured() ? await ociObj.healthCheck() : { healthy: false, latencyMs: 0, message: "OCI Object unconfigured." },
+        health: ociObj.isConfigured()
+          ? await ociObj.healthCheck()
+          : { healthy: false, latencyMs: 0, message: "OCI Object unconfigured." },
         capacity: ociObj.isConfigured() ? await ociObj.getCapacity() : null,
       },
     ];
 
-    // 4. Query Actual Supabase Metadata
+    // 3. Query Space-Scoped Supabase Metadata
     let totalAssets = 0;
     let totalAssetBytes = 0;
     const coverageCounts = {
@@ -127,29 +126,48 @@ export async function GET() {
     let pendingJobsCount = 0;
     let failedJobsCount = 0;
 
-    const { data: assetsData } = (await (supabase as any)
-      .from("media_assets")
-      .select("id, size_bytes, backup_status")) as { data: any[] | null };
+    if (!auth.isDemoMode && auth.spaceId) {
+      const supabase: any = await createClient();
+      const { data: assetsData, error: assetsError } = await supabase
+        .from("media_assets")
+        .select("id, file_size_bytes, backup_status")
+        .eq("space_id", auth.spaceId);
 
-    if (assetsData) {
-      totalAssets = assetsData.length;
-      for (const asset of assetsData) {
-        totalAssetBytes += asset.size_bytes || 0;
-        if (asset.backup_status === "primary_only") coverageCounts.primaryOnly++;
-        else if (asset.backup_status === "backup_pending") coverageCounts.backupPending++;
-        else if (asset.backup_status === "partially_backed_up") coverageCounts.partiallyBackedUp++;
-        else if (asset.backup_status === "fully_backed_up") coverageCounts.fullyBackedUp++;
-        else if (asset.backup_status === "integrity_error") coverageCounts.integrityError++;
+      if (assetsError) {
+        throw assetsError;
       }
-    }
 
-    const { data: jobsData } = (await (supabase as any)
-      .from("backup_jobs")
-      .select("id, status")) as { data: any[] | null };
+      const assetIds: string[] = [];
+      if (assetsData) {
+        totalAssets = assetsData.length;
+        for (const asset of assetsData) {
+          assetIds.push(asset.id);
+          totalAssetBytes += Number(asset.file_size_bytes) || 0;
+          if (asset.backup_status === "primary_only") coverageCounts.primaryOnly++;
+          else if (asset.backup_status === "backup_pending") coverageCounts.backupPending++;
+          else if (asset.backup_status === "partially_backed_up") coverageCounts.partiallyBackedUp++;
+          else if (asset.backup_status === "fully_backed_up") coverageCounts.fullyBackedUp++;
+          else if (asset.backup_status === "integrity_error") coverageCounts.integrityError++;
+        }
+      }
 
-    if (jobsData) {
-      pendingJobsCount = jobsData.filter((j) => j.status === "pending" || j.status === "in_progress").length;
-      failedJobsCount = jobsData.filter((j) => j.status === "failed").length;
+      if (assetIds.length > 0) {
+        const { data: jobsData, error: jobsError } = await supabase
+          .from("backup_jobs")
+          .select("id, status")
+          .in("media_id", assetIds);
+
+        if (jobsError) {
+          throw jobsError;
+        }
+
+        if (jobsData) {
+          pendingJobsCount = jobsData.filter(
+            (j: any) => j.status === "pending" || j.status === "in_progress" || j.status === "processing"
+          ).length;
+          failedJobsCount = jobsData.filter((j: any) => j.status === "failed").length;
+        }
+      }
     }
 
     const drReadinessPercent =
@@ -160,10 +178,11 @@ export async function GET() {
     return NextResponse.json({
       status: "success",
       timestamp: new Date().toISOString(),
+      isDemoMode: auth.isDemoMode,
       primary: primaryDetails,
       secondaries,
       metadataAuthority: {
-        engine: "Supabase PostgreSQL",
+        engine: auth.isDemoMode ? "Local Development Mode" : "Supabase PostgreSQL",
         totalAssets,
         totalAssetBytes,
         coverageBreakdown: {
@@ -184,14 +203,7 @@ export async function GET() {
         guaranteeNotice: "Free tier availability is governed by cloud provider terms and quotas.",
       },
     });
-  } catch (err: any) {
-    console.error("[Storage API] Capacity calculation error:", err);
-    return NextResponse.json(
-      {
-        status: "error",
-        message: err.message,
-      },
-      { status: 500 }
-    );
+  } catch (err) {
+    return safeErrorResponse(err, "Failed to compute storage capacity metrics.");
   }
 }

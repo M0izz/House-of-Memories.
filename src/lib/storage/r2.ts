@@ -1,7 +1,8 @@
 // ============================================================================
-// House of Memories — Private Cloudflare R2 Storage Service
+// House of Memories — Private Cloudflare R2 Storage Service (Hardened)
 // ============================================================================
 
+import crypto from "crypto";
 import {
   S3Client,
   PutObjectCommand,
@@ -10,6 +11,7 @@ import {
   DeleteObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { validateStorageKey } from "./providers/minio-provider.ts";
 
 // Allowed MIME types for memories archive
 export const ALLOWED_MIME_TYPES = new Set([
@@ -52,7 +54,6 @@ export interface UploadReservation {
   expiresAt: number;
 }
 
-// In-memory reservations store (for local validation & short-lived verification)
 declare global {
   // eslint-disable-next-line no-var
   var __homUploadReservations: Map<string, UploadReservation> | undefined;
@@ -76,14 +77,59 @@ export function isR2Configured(): boolean {
     accessKeyId &&
     secretAccessKey &&
     bucketName &&
-    !accountId.includes("placeholder")
+    !accountId.includes("placeholder") &&
+    !accessKeyId.includes("placeholder") &&
+    !secretAccessKey.includes("placeholder")
   );
 }
 
+function assertR2PermittedOrConfigured(): void {
+  if (!isR2Configured() && process.env.NODE_ENV === "production") {
+    throw new Error(
+      "Production storage configuration error: Cloudflare R2 credentials are required in production."
+    );
+  }
+}
+
+/**
+ * Validates that a storage key is safe (no traversal, no control characters)
+ * and strictly scoped to the caller's spaceId.
+ */
+export function assertStoragePathOwnership(
+  storagePath: string,
+  spaceId: string | null | undefined
+): string {
+  if (!spaceId || !spaceId.trim()) {
+    throw new Error("Forbidden: Active memory space membership required.");
+  }
+  if (/[\0\r\n]/.test(storagePath)) {
+    throw new Error("Invalid storage path characters.");
+  }
+  const normalized = validateStorageKey(storagePath);
+  const cleanSpace = spaceId.trim();
+
+  if (
+    !normalized.startsWith(`spaces/${cleanSpace}/`) &&
+    !normalized.startsWith(`${cleanSpace}/`)
+  ) {
+    throw new Error("Forbidden: Access denied to cross-space media asset.");
+  }
+
+  return normalized;
+}
+
+export function getReservation(reservationId: string): UploadReservation | undefined {
+  return getReservationsMap().get(reservationId);
+}
+
 export function getR2Client(): S3Client {
-  const accountId = process.env.R2_ACCOUNT_ID || "placeholder-account";
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID || "placeholder-key";
-  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY || "placeholder-secret";
+  if (!isR2Configured()) {
+    throw new Error("Cloudflare R2 is not configured.");
+  }
+
+  const accountId = process.env.R2_ACCOUNT_ID!;
+  const accessKeyId = process.env.R2_ACCESS_KEY_ID!;
+  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY!;
 
   return new S3Client({
     region: "auto",
@@ -114,6 +160,12 @@ export async function createUploadAuthorization(params: {
 }> {
   const { spaceId, userId, fileName, fileSizeBytes, mimeType, currentSpaceUsageBytes = 0 } = params;
 
+  if (!spaceId || !userId) {
+    throw new Error("Unauthorized: Space ID and User ID are required.");
+  }
+
+  assertR2PermittedOrConfigured();
+
   // 1. MIME Validation
   if (!ALLOWED_MIME_TYPES.has(mimeType.toLowerCase())) {
     throw new Error(
@@ -122,7 +174,7 @@ export async function createUploadAuthorization(params: {
   }
 
   // 2. File Size Validation
-  if (fileSizeBytes <= 0 || fileSizeBytes > MAX_FILE_SIZE_BYTES) {
+  if (!Number.isFinite(fileSizeBytes) || fileSizeBytes <= 0 || fileSizeBytes > MAX_FILE_SIZE_BYTES) {
     throw new Error(
       `File size (${(fileSizeBytes / 1024 / 1024).toFixed(1)}MB) exceeds maximum limit of 100MB.`
     );
@@ -139,12 +191,12 @@ export async function createUploadAuthorization(params: {
   const now = new Date();
   const year = now.getUTCFullYear();
   const month = String(now.getUTCMonth() + 1).padStart(2, "0");
-  const randomSuffix = Math.random().toString(36).substring(2, 10);
+  const randomSuffix = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
   const bareName = fileName.split(/[/\\]/).pop() || "upload";
-  const sanitizedName = bareName.replace(/^\.+/, "").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const sanitizedName = bareName.replace(/^\.+/, "").replace(/[^a-zA-Z0-9._-]/g, "_") || "file";
   const storagePath = `spaces/${spaceId}/${year}/${month}/${Date.now()}-${randomSuffix}-${sanitizedName}`;
 
-  const reservationId = `res_${Date.now()}_${randomSuffix}`;
+  const reservationId = `res_${crypto.randomUUID()}`;
   const nowEpoch = Date.now();
   const expiresAt = nowEpoch + UPLOAD_URL_EXPIRY_SECONDS * 1000;
 
@@ -153,9 +205,9 @@ export async function createUploadAuthorization(params: {
     spaceId,
     userId,
     storagePath,
-    fileName,
+    fileName: sanitizedName,
     fileSizeBytes,
-    mimeType,
+    mimeType: mimeType.toLowerCase(),
     status: "pending",
     createdAt: nowEpoch,
     expiresAt,
@@ -164,12 +216,12 @@ export async function createUploadAuthorization(params: {
   const reservations = getReservationsMap();
   reservations.set(reservationId, reservation);
 
-  // If R2 is not configured, provide mock presigned upload URL for local dev
+  // Only allow mock upload endpoint in explicit non-production dev/test mode
   if (!isR2Configured()) {
     return {
       reservationId,
       storagePath,
-      uploadUrl: `/api/media/upload/mock?reservationId=${reservationId}`,
+      uploadUrl: `/api/media/upload/mock?reservationId=${encodeURIComponent(reservationId)}`,
       expiresInSeconds: UPLOAD_URL_EXPIRY_SECONDS,
       isDemoMode: true,
     };
@@ -182,7 +234,7 @@ export async function createUploadAuthorization(params: {
   const command = new PutObjectCommand({
     Bucket: bucket,
     Key: storagePath,
-    ContentType: mimeType,
+    ContentType: mimeType.toLowerCase(),
     ContentLength: fileSizeBytes,
   });
 
@@ -200,18 +252,30 @@ export async function createUploadAuthorization(params: {
 }
 
 /**
- * Verifies that the client uploaded the file to R2, validates object headers,
+ * Verifies that the client uploaded the file to R2, validates reservation ownership & headers,
  * and marks reservation as completed.
  */
 export async function verifyAndCompleteUpload(params: {
   reservationId: string;
   storagePath: string;
+  expectedSpaceId?: string | null;
+  expectedUserId?: string | null;
 }): Promise<{ verified: boolean; reservation: UploadReservation }> {
+  assertR2PermittedOrConfigured();
+
   const reservations = getReservationsMap();
   const reservation = reservations.get(params.reservationId);
 
   if (!reservation) {
     throw new Error("Upload reservation not found or expired.");
+  }
+
+  if (params.expectedSpaceId && reservation.spaceId !== params.expectedSpaceId) {
+    throw new Error("Forbidden: Upload reservation belongs to another memory space.");
+  }
+
+  if (params.expectedUserId && reservation.userId !== params.expectedUserId) {
+    throw new Error("Forbidden: Upload reservation belongs to another user.");
   }
 
   if (reservation.storagePath !== params.storagePath) {
@@ -235,7 +299,6 @@ export async function verifyAndCompleteUpload(params: {
         })
       );
 
-      // Verify uploaded size is non-zero
       if (!head.ContentLength || head.ContentLength === 0) {
         reservation.status = "failed";
         throw new Error("Uploaded object in storage is empty.");
@@ -254,11 +317,13 @@ export async function verifyAndCompleteUpload(params: {
  * Generates an authenticated, short-lived download URL for private media.
  */
 export async function getAuthorizedDownloadUrl(storagePath: string): Promise<string> {
+  assertR2PermittedOrConfigured();
+
   if (!isR2Configured()) {
-    // In local dev without R2, return the storagePath or mock asset
-    return storagePath.startsWith("http")
-      ? storagePath
-      : `https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80`;
+    if (storagePath.startsWith("http://") || storagePath.startsWith("https://")) {
+      return storagePath;
+    }
+    return `/api/media/local/${storagePath}`;
   }
 
   const s3 = getR2Client();
@@ -278,6 +343,8 @@ export async function getAuthorizedDownloadUrl(storagePath: string): Promise<str
  * Permanently deletes an object from private Cloudflare R2 bucket.
  */
 export async function deleteR2Object(storagePath: string): Promise<boolean> {
+  assertR2PermittedOrConfigured();
+
   if (!isR2Configured()) {
     return true;
   }

@@ -1,14 +1,11 @@
 import { NextResponse } from "next/server";
-import { getAuthContext } from "@/lib/repositories/memory-repository";
-import { deleteR2Object } from "@/lib/storage/r2";
+import { deleteR2Object, assertStoragePathOwnership } from "@/lib/storage/r2";
+import { requireAuthSpace, safeErrorResponse } from "@/lib/api-security";
 
 export async function DELETE(request: Request) {
   try {
-    const auth = await getAuthContext();
-
-    if (!auth.isAuthenticated) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
     const { searchParams } = new URL(request.url);
     const storagePath = searchParams.get("storagePath");
@@ -20,27 +17,18 @@ export async function DELETE(request: Request) {
       );
     }
 
-    // Space ownership validation
-    if (auth.spaceId && storagePath.startsWith("spaces/")) {
-      const pathSpaceId = storagePath.split("/")[1];
-      if (pathSpaceId && pathSpaceId !== auth.spaceId) {
-        return NextResponse.json(
-          { error: "Forbidden: Cannot delete media from another space." },
-          { status: 403 }
-        );
-      }
-    }
+    const sanitizedPath = assertStoragePathOwnership(
+      storagePath,
+      authCheck.auth.spaceId
+    );
 
-    const deleted = await deleteR2Object(storagePath);
+    const deleted = await deleteR2Object(sanitizedPath);
 
     return NextResponse.json({
       success: deleted,
       message: "Media object deleted from private storage.",
     });
-  } catch (error: any) {
-    return NextResponse.json(
-      { error: error?.message || "Failed to delete media object" },
-      { status: 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to delete media object");
   }
 }

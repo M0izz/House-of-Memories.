@@ -17,6 +17,8 @@ export const APPLICATION_TABLES = [
   "memories",
   "albums",
   "album_memories",
+  "memory_locations",
+  "memory_location_links",
   "media_assets",
   "media_replicas",
   "backup_jobs",
@@ -77,9 +79,16 @@ export function loadMigrationSchemas() {
 export async function exportDatabase(options = {}) {
   const {
     customDir = BACKUP_DIR,
-    passphrase = process.env.HOM_BACKUP_ENCRYPTION_KEY || "house-of-memories-secure-dr-key-2027",
+    passphrase = process.env.HOM_BACKUP_ENCRYPTION_KEY,
     customStore = null, // Mock DB for test environments
   } = options;
+
+  if (!passphrase || passphrase.length < 12) {
+    throw new Error(
+      "SECURITY ERROR: Missing or weak backup encryption key. " +
+      "Set HOM_BACKUP_ENCRYPTION_KEY (minimum 12 characters) or pass an explicit passphrase."
+    );
+  }
 
   console.log("============================================================");
   console.log("🗄️  House of Memories — PostgreSQL Database Backup");

@@ -4,9 +4,12 @@ import {
   fetchLocations,
   createLocationRecord,
 } from "@/lib/repositories/location-repository";
-import { getAuthContext } from "@/lib/repositories/memory-repository";
-
-const MAX_BODY_BYTES = 100 * 1024; // 100 KB request size limit
+import {
+  requireAuthSpace,
+  readJsonBodyWithLimit,
+  isValidRecordId,
+  safeErrorResponse,
+} from "@/lib/api-security";
 
 const CreateLocationSchema = z.object({
   name: z.string().trim().min(1, "Location name is required").max(120, "Location name must not exceed 120 characters"),
@@ -22,15 +25,10 @@ const CreateLocationSchema = z.object({
 
 export async function GET(request: Request) {
   try {
-    const auth = await getAuthContext();
+    const authCheck = await requireAuthSpace({ requireSpace: false });
+    if (!authCheck.ok) return authCheck.response;
 
-    if (!auth.isAuthenticated) {
-      return NextResponse.json(
-        { error: "Authentication required to view memory footprints." },
-        { status: 401 }
-      );
-    }
-
+    const { auth } = authCheck;
     if (!auth.spaceId && !auth.isDemoMode) {
       return NextResponse.json(
         {
@@ -56,46 +54,17 @@ export async function GET(request: Request) {
       totalLocations: result.locations.length,
       isDemoMode: result.isDemoMode,
     });
-  } catch (error: any) {
-    const isAuthError = error.message?.includes("Authentication") || error.message?.includes("sign in");
-    const isSpaceError = error.message?.includes("memory space") || error.message?.includes("Unauthorized");
-
-    return NextResponse.json(
-      { error: error.message || "Failed to fetch locations." },
-      { status: isAuthError ? 401 : isSpaceError ? 403 : 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to fetch locations.");
   }
 }
 
 export async function POST(request: Request) {
   try {
-    // 1. Enforce payload size boundary
-    const contentLength = request.headers.get("content-length");
-    if (contentLength && parseInt(contentLength, 10) > MAX_BODY_BYTES) {
-      return NextResponse.json(
-        { error: "Payload too large. Maximum request size is 100 KB." },
-        { status: 413 }
-      );
-    }
+    const authCheck = await requireAuthSpace({ requireSpace: true });
+    if (!authCheck.ok) return authCheck.response;
 
-    // 2. Strict Authentication & Space Membership
-    const auth = await getAuthContext();
-    if (!auth.isAuthenticated) {
-      return NextResponse.json(
-        { error: "Authentication required to create memory locations." },
-        { status: 401 }
-      );
-    }
-
-    if (!auth.spaceId && !auth.isDemoMode) {
-      return NextResponse.json(
-        { error: "Forbidden: You must belong to an active memory space to pin locations." },
-        { status: 403 }
-      );
-    }
-
-    // 3. Schema & Type Validation
-    const body = await request.json();
+    const body = await readJsonBodyWithLimit(request);
     const validated = CreateLocationSchema.safeParse(body);
 
     if (!validated.success) {
@@ -108,7 +77,17 @@ export async function POST(request: Request) {
       );
     }
 
-    // 4. Atomic Location Creation
+    if (validated.data.memoryIds) {
+      for (const memId of validated.data.memoryIds) {
+        if (!isValidRecordId(memId, authCheck.auth.isDemoMode)) {
+          return NextResponse.json(
+            { error: "Invalid memory identifier in linked memories." },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
     const { location, isDemoMode } = await createLocationRecord({
       name: validated.data.name,
       latitude: validated.data.latitude,
@@ -129,16 +108,7 @@ export async function POST(request: Request) {
       },
       { status: 201 }
     );
-  } catch (error: any) {
-    const isAtomicRollback = error.message?.includes("Atomic rollback");
-    const isAuth = error.message?.includes("Authentication");
-    const isForbidden = error.message?.includes("Unauthorized") || error.message?.includes("Forbidden");
-
-    return NextResponse.json(
-      {
-        error: error.message || "Failed to create location.",
-      },
-      { status: isAtomicRollback ? 400 : isAuth ? 401 : isForbidden ? 403 : 500 }
-    );
+  } catch (error) {
+    return safeErrorResponse(error, "Failed to create location.");
   }
 }

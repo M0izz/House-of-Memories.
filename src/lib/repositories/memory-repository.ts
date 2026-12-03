@@ -1,5 +1,5 @@
 // ============================================================================
-// House of Memories — Supabase-Backed Repository Layer
+// House of Memories — Supabase-Backed Repository Layer (Hardened)
 // ============================================================================
 
 import {
@@ -21,6 +21,10 @@ import type { Memory } from "../sample-data.ts";
 async function getSupabaseServerClient(): Promise<any> {
   const { createClient } = await import("../supabase/server.ts");
   return createClient();
+}
+
+function escapeIlike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 /**
@@ -48,7 +52,7 @@ export function isLocalDevPersistenceAllowed(): boolean {
 /**
  * Retrieves the authenticated user and their active memory space ID.
  * When running with live Supabase, enforces session validation.
- * In local dev mode without Supabase, returns mock session for seamless offline development.
+ * In local dev/test mode without Supabase, returns mock session for offline development.
  * In production, Supabase is strictly mandatory and never falls back to local data or mock identities.
  */
 export async function getAuthContext() {
@@ -82,7 +86,6 @@ export async function getAuthContext() {
     };
   }
 
-  // Find user's space from space_members
   const { data: memberRow, error: memberError } = await supabase
     .from("space_members")
     .select("space_id")
@@ -93,7 +96,7 @@ export async function getAuthContext() {
     return {
       isAuthenticated: true,
       userId: user.id,
-      spaceId: null, // User is authenticated but hasn't joined a memory space
+      spaceId: null,
       isDemoMode: false,
     };
   }
@@ -106,6 +109,19 @@ export async function getAuthContext() {
   };
 }
 
+function assertCloudWriteAuth(auth: Awaited<ReturnType<typeof getAuthContext>>): {
+  userId: string;
+  spaceId: string;
+} {
+  if (!auth.isAuthenticated || !auth.userId) {
+    throw new Error("Authentication required: Please sign in.");
+  }
+  if (!auth.spaceId) {
+    throw new Error("Unauthorized: User does not belong to an active memory space.");
+  }
+  return { userId: auth.userId, spaceId: auth.spaceId };
+}
+
 // ----------------------------------------------------------------------------
 // ALBUMS REPOSITORY
 // ----------------------------------------------------------------------------
@@ -116,14 +132,30 @@ export async function fetchAlbums(options?: {
 }) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const albums = listLocalAlbums(options);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const albums = listLocalAlbums({ ...options, spaceId: auth.spaceId || "space-hom-main" });
     const stats = getLocalArchiveStats(auth.spaceId || "space-hom-main");
     return {
       albums,
       totalAlbums: stats.totalAlbums,
       totalMemories: stats.totalMemories,
       isDemoMode: true,
+    };
+  }
+
+  if (!auth.isAuthenticated) {
+    throw new Error("Authentication required: Please sign in to view albums.");
+  }
+  if (!auth.spaceId) {
+    return {
+      albums: [],
+      totalAlbums: 0,
+      totalMemories: 0,
+      isDemoMode: false,
+      unassignedSpace: true,
     };
   }
 
@@ -147,8 +179,8 @@ export async function fetchAlbums(options?: {
     `)
     .eq("space_id", auth.spaceId);
 
-  if (options?.search) {
-    query = query.ilike("title", `%${options.search}%`);
+  if (options?.search?.trim()) {
+    query = query.ilike("title", `%${escapeIlike(options.search.trim())}%`);
   }
 
   if (options?.sort === "newest") {
@@ -170,7 +202,9 @@ export async function fetchAlbums(options?: {
     title: row.title,
     description: row.description,
     coverMemoryId: row.cover_memory_id,
-    coverImageUrl: row.cover_image_url || "https://images.unsplash.com/photo-1469854523086-cc02fe5d8800?auto=format&fit=crop&w=1200&q=80",
+    coverImageUrl:
+      row.cover_image_url ||
+      "https://images.unsplash.com/photo-1469854523086-cc02fe5d8800?auto=format&fit=crop&w=1200&q=80",
     createdBy: row.created_by,
     isFavorite: row.is_favorite ?? false,
     createdAt: row.created_at,
@@ -179,12 +213,13 @@ export async function fetchAlbums(options?: {
     previewImages: [],
   }));
 
-  // Total memories across the space
-  const { count: memoryCount } = await supabase
+  const { count: memoryCount, error: countError } = await supabase
     .from("memories")
     .select("*", { count: "exact", head: true })
     .eq("space_id", auth.spaceId)
     .is("deleted_at", null);
+
+  if (countError) throw countError;
 
   return {
     albums,
@@ -197,9 +232,19 @@ export async function fetchAlbums(options?: {
 export async function fetchAlbumById(albumId: string) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const album = getLocalAlbumById(albumId);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const album = getLocalAlbumById(albumId, auth.spaceId || "space-hom-main");
     return { album, isDemoMode: true };
+  }
+
+  if (!auth.isAuthenticated) {
+    throw new Error("Authentication required: Please sign in to view album.");
+  }
+  if (!auth.spaceId) {
+    return { album: null, isDemoMode: false };
   }
 
   const supabase: any = await getSupabaseServerClient();
@@ -223,8 +268,7 @@ export async function fetchAlbumById(albumId: string) {
 
   if (albumError || !albumRow) return { album: null, isDemoMode: false };
 
-  // Fetch memories associated with this album via junction table
-  const { data: junctionRows } = await supabase
+  const { data: junctionRows, error: junctionError } = await supabase
     .from("album_memories")
     .select(`
       memory_id,
@@ -236,6 +280,7 @@ export async function fetchAlbumById(albumId: string) {
         created_at,
         is_favorite,
         created_by,
+        deleted_at,
         memory_media (
           storage_path,
           media_type
@@ -244,8 +289,10 @@ export async function fetchAlbumById(albumId: string) {
     `)
     .eq("album_id", albumId);
 
+  if (junctionError) throw junctionError;
+
   const memories: Memory[] = (junctionRows || [])
-    .filter((j: any) => j.memories)
+    .filter((j: any) => j.memories && !j.memories.deleted_at)
     .map((j: any) => {
       const m = j.memories;
       const media = m.memory_media?.[0];
@@ -257,7 +304,9 @@ export async function fetchAlbumById(albumId: string) {
         date: m.captured_at ? new Date(m.captured_at).toISOString().split("T")[0] : "",
         capturedAt: m.captured_at || m.created_at,
         location: "Our Sanctuary",
-        imageUrl: media?.storage_path || "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80",
+        imageUrl:
+          media?.storage_path ||
+          "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80",
         mediaType: media?.media_type || "image",
         tag: "Album",
         isFavorite: m.is_favorite,
@@ -271,7 +320,10 @@ export async function fetchAlbumById(albumId: string) {
     title: albumRow.title,
     description: albumRow.description,
     coverMemoryId: albumRow.cover_memory_id,
-    coverImageUrl: albumRow.cover_image_url || (memories[0]?.imageUrl ?? "https://images.unsplash.com/photo-1469854523086-cc02fe5d8800?auto=format&fit=crop&w=1200&q=80"),
+    coverImageUrl:
+      albumRow.cover_image_url ||
+      (memories[0]?.imageUrl ??
+        "https://images.unsplash.com/photo-1469854523086-cc02fe5d8800?auto=format&fit=crop&w=1200&q=80"),
     createdBy: albumRow.created_by,
     isFavorite: albumRow.is_favorite,
     createdAt: albumRow.created_at,
@@ -293,20 +345,24 @@ export async function createAlbumRecord(data: {
 }) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const album = createLocalAlbum(data);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const album = createLocalAlbum({ ...data, spaceId: auth.spaceId || "space-hom-main" });
     return { album, isDemoMode: true };
   }
 
+  const { userId, spaceId } = assertCloudWriteAuth(auth);
   const supabase: any = await getSupabaseServerClient();
   const { data: inserted, error } = await supabase
     .from("albums")
     .insert({
-      space_id: auth.spaceId,
+      space_id: spaceId,
       title: data.title.trim(),
       description: data.description?.trim() || null,
       cover_image_url: data.coverImageUrl || null,
-      created_by: auth.userId!,
+      created_by: userId,
     })
     .select()
     .single();
@@ -326,11 +382,15 @@ export async function updateAlbumRecord(
 ) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const album = updateLocalAlbum(albumId, data);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const album = updateLocalAlbum(albumId, data, auth.spaceId || "space-hom-main");
     return { album, isDemoMode: true };
   }
 
+  const { spaceId } = assertCloudWriteAuth(auth);
   const supabase: any = await getSupabaseServerClient();
   const updatePayload: Record<string, any> = {
     updated_at: new Date().toISOString(),
@@ -345,9 +405,9 @@ export async function updateAlbumRecord(
     .from("albums")
     .update(updatePayload)
     .eq("id", albumId)
-    .eq("space_id", auth.spaceId)
+    .eq("space_id", spaceId)
     .select()
-    .single();
+    .maybeSingle();
 
   if (error) throw error;
   return { album: updated, isDemoMode: false };
@@ -356,43 +416,76 @@ export async function updateAlbumRecord(
 export async function deleteAlbumRecord(albumId: string) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const ok = deleteLocalAlbum(albumId);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const ok = deleteLocalAlbum(albumId, auth.spaceId || "space-hom-main");
     return { success: ok, isDemoMode: true };
   }
 
+  const { spaceId } = assertCloudWriteAuth(auth);
   const supabase: any = await getSupabaseServerClient();
-  // Deleting album cascades to album_memories junction table; original memories remain safely preserved.
-  const { error } = await supabase
+  const { data: deleted, error } = await supabase
     .from("albums")
     .delete()
     .eq("id", albumId)
-    .eq("space_id", auth.spaceId);
+    .eq("space_id", spaceId)
+    .select("id");
 
   if (error) throw error;
-  return { success: true, isDemoMode: false };
+  return { success: (deleted?.length || 0) > 0, isDemoMode: false };
 }
 
 export async function linkMemoriesToAlbum(albumId: string, memoryIds: string[]) {
+  const uniqueMemoryIds = Array.from(new Set(memoryIds));
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const result = addLocalMemoriesToAlbum(albumId, memoryIds);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const result = addLocalMemoriesToAlbum(
+      albumId,
+      uniqueMemoryIds,
+      "Alex",
+      auth.spaceId || "space-hom-main"
+    );
     return { ...result, isDemoMode: true };
   }
 
+  const { userId, spaceId } = assertCloudWriteAuth(auth);
   const supabase: any = await getSupabaseServerClient();
 
-  // Cross-space relationship verification:
-  // Ensure all memoryIds belong strictly to the user's space before adding to the album!
+  // Verify album belongs strictly to the caller's space
+  const { data: albumRow, error: albumErr } = await supabase
+    .from("albums")
+    .select("id")
+    .eq("id", albumId)
+    .eq("space_id", spaceId)
+    .maybeSingle();
+
+  if (albumErr) throw albumErr;
+  if (!albumRow) {
+    throw new Error("Album not found in your memory space.");
+  }
+
+  // Cross-space relationship verification for memories
   const { data: validMemories, error: verifyError } = await supabase
     .from("memories")
     .select("id")
-    .eq("space_id", auth.spaceId)
-    .in("id", memoryIds);
+    .eq("space_id", spaceId)
+    .is("deleted_at", null)
+    .in("id", uniqueMemoryIds);
 
   if (verifyError) throw verifyError;
   const verifiedIds = (validMemories || []).map((m: any) => m.id);
+
+  if (verifiedIds.length !== uniqueMemoryIds.length) {
+    throw new Error(
+      "Atomic rollback: One or more selected memories do not belong to your memory space."
+    );
+  }
 
   if (verifiedIds.length === 0) {
     return { addedCount: 0, duplicateCount: 0, isDemoMode: false };
@@ -401,7 +494,7 @@ export async function linkMemoriesToAlbum(albumId: string, memoryIds: string[]) 
   const recordsToInsert = verifiedIds.map((memId: string) => ({
     album_id: albumId,
     memory_id: memId,
-    added_by: auth.userId!,
+    added_by: userId,
   }));
 
   const { data: inserted, error: insertError } = await supabase
@@ -421,20 +514,39 @@ export async function linkMemoriesToAlbum(albumId: string, memoryIds: string[]) 
 export async function unlinkMemoryFromAlbum(albumId: string, memoryId: string) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const ok = removeLocalMemoryFromAlbum(albumId, memoryId);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const ok = removeLocalMemoryFromAlbum(albumId, memoryId, auth.spaceId || "space-hom-main");
     return { success: ok, isDemoMode: true };
   }
 
+  const { spaceId } = assertCloudWriteAuth(auth);
   const supabase: any = await getSupabaseServerClient();
-  const { error } = await supabase
+
+  // Verify album belongs strictly to the caller's space before deleting junction row
+  const { data: albumRow, error: albumErr } = await supabase
+    .from("albums")
+    .select("id")
+    .eq("id", albumId)
+    .eq("space_id", spaceId)
+    .maybeSingle();
+
+  if (albumErr) throw albumErr;
+  if (!albumRow) {
+    return { success: false, isDemoMode: false };
+  }
+
+  const { data: deleted, error } = await supabase
     .from("album_memories")
     .delete()
     .eq("album_id", albumId)
-    .eq("memory_id", memoryId);
+    .eq("memory_id", memoryId)
+    .select("id");
 
   if (error) throw error;
-  return { success: true, isDemoMode: false };
+  return { success: (deleted?.length || 0) > 0, isDemoMode: false };
 }
 
 // ----------------------------------------------------------------------------
@@ -444,9 +556,19 @@ export async function unlinkMemoryFromAlbum(albumId: string, memoryId: string) {
 export async function fetchAllMemories() {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
     const memories = listLocalMemories();
     return { memories, isDemoMode: true };
+  }
+
+  if (!auth.isAuthenticated) {
+    throw new Error("Authentication required: Please sign in to view memories.");
+  }
+  if (!auth.spaceId) {
+    return { memories: [], isDemoMode: false, unassignedSpace: true };
   }
 
   const supabase: any = await getSupabaseServerClient();
@@ -481,7 +603,9 @@ export async function fetchAllMemories() {
       date: m.captured_at ? new Date(m.captured_at).toISOString().split("T")[0] : "",
       capturedAt: m.captured_at || m.created_at,
       location: "Our Sanctuary",
-      imageUrl: media?.storage_path || "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80",
+      imageUrl:
+        media?.storage_path ||
+        "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80",
       mediaType: media?.media_type || "image",
       tag: "Memory",
       isFavorite: m.is_favorite,
@@ -492,23 +616,29 @@ export async function fetchAllMemories() {
   return { memories, isDemoMode: false };
 }
 
-export async function insertMemoryRecord(data: Partial<Memory>) {
+export async function insertMemoryRecord(
+  data: Partial<Memory> & { fileSizeBytes?: number; mimeType?: string }
+) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
     const memory = createLocalMemory(data);
     return { memory, isDemoMode: true };
   }
 
+  const { userId, spaceId } = assertCloudWriteAuth(auth);
   const supabase: any = await getSupabaseServerClient();
   const { data: inserted, error } = await supabase
     .from("memories")
     .insert({
-      space_id: auth.spaceId,
+      space_id: spaceId,
       title: data.title || null,
       caption: data.caption || null,
       captured_at: data.capturedAt || new Date().toISOString(),
-      created_by: auth.userId!,
+      created_by: userId,
       is_favorite: data.isFavorite || false,
     })
     .select()
@@ -516,16 +646,26 @@ export async function insertMemoryRecord(data: Partial<Memory>) {
 
   if (error) throw error;
 
-  // If media URL is provided, record it in memory_media
   if (data.imageUrl) {
-    await supabase.from("memory_media").insert({
+    const { error: mediaError } = await supabase.from("memory_media").insert({
       memory_id: inserted.id,
       storage_path: data.imageUrl,
       media_type: data.mediaType || "image",
-      mime_type: data.mediaType === "video" ? "video/mp4" : "image/jpeg",
-      file_size_bytes: 0,
+      mime_type:
+        data.mimeType ||
+        (data.mediaType === "video"
+          ? "video/mp4"
+          : data.mediaType === "audio"
+            ? "audio/mpeg"
+            : "image/jpeg"),
+      file_size: typeof data.fileSizeBytes === "number" ? data.fileSizeBytes : 0,
       bucket: "memories",
     });
+
+    if (mediaError) {
+      await supabase.from("memories").delete().eq("id", inserted.id);
+      throw mediaError;
+    }
   }
 
   return { memory: inserted, isDemoMode: false };
@@ -534,14 +674,23 @@ export async function insertMemoryRecord(data: Partial<Memory>) {
 export async function fetchAvailableMemoriesForAlbum(albumId: string) {
   const auth = await getAuthContext();
 
-  if (auth.isDemoMode || !auth.spaceId) {
-    const items = listAvailableMemoriesForSelection(albumId);
+  if (auth.isDemoMode) {
+    if (!isLocalDevPersistenceAllowed()) {
+      throw new Error("Local persistence is strictly prohibited in production.");
+    }
+    const items = listAvailableMemoriesForSelection(albumId, auth.spaceId || "space-hom-main");
     return { items, isDemoMode: true };
+  }
+
+  if (!auth.isAuthenticated) {
+    throw new Error("Authentication required: Please sign in.");
+  }
+  if (!auth.spaceId) {
+    return { items: [], isDemoMode: false, unassignedSpace: true };
   }
 
   const supabase: any = await getSupabaseServerClient();
 
-  // 1. Fetch all memories in the user's space
   const { data: allMemories, error: memError } = await supabase
     .from("memories")
     .select(`
@@ -563,13 +712,25 @@ export async function fetchAvailableMemoriesForAlbum(albumId: string) {
 
   if (memError) throw memError;
 
-  // 2. Fetch existing relations for this album
-  const { data: existingLinks } = await supabase
-    .from("album_memories")
-    .select("memory_id")
-    .eq("album_id", albumId);
+  let linkedSet = new Set<string>();
+  if (albumId) {
+    // Only read album_memories if the album belongs to auth.spaceId
+    const { data: albumRow } = await supabase
+      .from("albums")
+      .select("id")
+      .eq("id", albumId)
+      .eq("space_id", auth.spaceId)
+      .maybeSingle();
 
-  const linkedSet = new Set((existingLinks || []).map((l: any) => l.memory_id));
+    if (albumRow) {
+      const { data: existingLinks } = await supabase
+        .from("album_memories")
+        .select("memory_id")
+        .eq("album_id", albumId);
+
+      linkedSet = new Set((existingLinks || []).map((l: any) => l.memory_id));
+    }
+  }
 
   const items = (allMemories || []).map((m: any) => {
     const media = m.memory_media?.[0];
@@ -581,7 +742,9 @@ export async function fetchAvailableMemoriesForAlbum(albumId: string) {
       date: m.captured_at ? new Date(m.captured_at).toISOString().split("T")[0] : "",
       capturedAt: m.captured_at || m.created_at,
       location: "Our Sanctuary",
-      imageUrl: media?.storage_path || "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80",
+      imageUrl:
+        media?.storage_path ||
+        "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1200&q=80",
       mediaType: media?.media_type || "image",
       tag: "Memory",
       isFavorite: m.is_favorite,
